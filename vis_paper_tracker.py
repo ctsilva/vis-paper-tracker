@@ -3,10 +3,10 @@
 VIS Paper Tracker
 
 A tool for tracking the online availability of IEEE VIS conference papers across multiple academic sources.
-Currently configured for VIS 2025, but designed to be adaptable for future conferences.
+Defaults to VIS 2026; any conference year can be selected with --year.
 
 Main Features:
-- Automatic web scraping from IEEE VIS 2025 website
+- Automatic web scraping from the IEEE VIS website for the selected year
 - Searches papers across multiple academic sources (arXiv, Semantic Scholar)
 - Paper type classification (Full Paper, Short Paper - posters excluded)
 - Session tracking and author list cleaning
@@ -17,12 +17,12 @@ Main Features:
 - Optional detailed logging with statistics
 
 Usage:
-    python3 vis_paper_tracker.py --scrape --add-papers vis2025_papers.json --update --report
+    python3 vis_paper_tracker.py --scrape --add-papers vis2026_papers.json --update --report
 
 Authors: Claudio Silva & Claude
 License: MIT License
-Version: 1.1.0 (September 2025)
-Date: 2025
+Version: 1.2.0 (September 2026)
+Date: 2026
 """
 
 import json
@@ -35,10 +35,21 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 import argparse
 import logging
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 import re
 from bs4 import BeautifulSoup
 import html
+
+# Default conference year to track (override with --year)
+DEFAULT_YEAR = 2026
+
+# Search sources that can be queried, in the order they are tried (--sources)
+ALL_SOURCES = ['arxiv', 'semantic_scholar']
+
+# Sources used by default. Semantic Scholar's unauthenticated API is throttled
+# hard enough that it dominates the runtime while adding few finds, so it is
+# opt-in: --sources arxiv,semantic_scholar
+DEFAULT_SOURCES = ['arxiv']
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -55,10 +66,13 @@ class PaperInfo:
         session: Conference session name (e.g., "Best Papers", "Visual Design")
         award: Award designation if any (e.g., "Best Paper", "Honorable Mention")
         paper_type: Type of paper ("full", "short", "unknown" - posters are excluded from tracking)
+        venue: Publication venue tag shown next to the title, if any (e.g. "TVCG", "CG&A")
+        location: Presentation location or mode listed by the conference (e.g. "Boston")
         first_found_date: ISO date string when paper was first found online
         last_checked_date: ISO date string of most recent availability check
         urls: List of URLs where the paper has been found
         abstract: Paper abstract text (longest version if found from multiple sources)
+        pdf_path: Path to the downloaded PDF, relative to the project, if one was fetched
         source_type: Comma-separated list of sources where found (arxiv, semantic_scholar)
         status: Current availability status ("not_found", "found", "error")
     """
@@ -67,10 +81,13 @@ class PaperInfo:
     session: str = ""
     award: str = ""
     paper_type: str = ""  # full, short, unknown (posters excluded)
+    venue: str = ""  # TVCG, CG&A, or "" for conference-only papers
+    location: str = ""  # presentation site or mode, when listed
     first_found_date: Optional[str] = None
     last_checked_date: Optional[str] = None
     urls: List[str] = None
     abstract: str = ""
+    pdf_path: str = ""  # local PDF once downloaded with --download-pdfs
     source_type: str = ""  # arxiv, semantic_scholar, etc.
     status: str = "not_found"  # not_found, found, error
     
@@ -90,6 +107,8 @@ class PaperSearcher:
     - Generating reports on availability status
 
     Attributes:
+        year: IEEE VIS conference year being tracked
+        sources: Search sources to query, in priority order
         data_dir: Directory path for storing tracking data
         index_file: Path to JSON index file
         csv_file: Path to CSV export file
@@ -97,14 +116,19 @@ class PaperSearcher:
         request_delay: Seconds to wait between API requests (rate limiting)
     """
 
-    def __init__(self, data_dir: str = "paper_tracking_data", log_file: Optional[str] = None):
+    def __init__(self, data_dir: str = "paper_tracking_data", log_file: Optional[str] = None,
+                 year: int = DEFAULT_YEAR, sources: Optional[List[str]] = None):
         """
         Initialize the PaperSearcher with a data directory.
 
         Args:
             data_dir: Directory path for storing tracking data (default: "paper_tracking_data")
             log_file: Optional log file path for detailed logging
+            year: IEEE VIS conference year to track (default: DEFAULT_YEAR)
+            sources: Search sources to query, in priority order (default: DEFAULT_SOURCES)
         """
+        self.year = year
+        self.sources = sources or list(DEFAULT_SOURCES)
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(exist_ok=True)
         self.index_file = self.data_dir / "paper_index.json"
@@ -133,8 +157,22 @@ class PaperSearcher:
             }
         }
         
-        # Rate limiting
-        self.request_delay = 1.5  # seconds between requests
+        # Rate limiting. arXiv asks for one request every 3 seconds and answers
+        # with HTTP 429 when that is exceeded, so each host gets its own spacing.
+        self.request_delay = 1.5  # default seconds between requests to one host
+        # Semantic Scholar's unauthenticated pool is shared across all callers and
+        # answers 429 readily, so it gets the same conservative spacing as arXiv.
+        self.host_delays = {
+            'export.arxiv.org': 5.0,
+            'arxiv.org': 5.0,
+            'api.semanticscholar.org': 3.0,
+        }
+        # arXiv asks API clients to identify themselves
+        self.api_headers = {
+            'User-Agent': f'VISPaperTracker/1.2 (+https://github.com/; VIS{year} paper availability)'
+        }
+        self.last_request_time = {}  # host -> monotonic timestamp of last request
+        self.max_retries = 4  # retries per request when rate limited or on server errors
         
     def load_existing_data(self) -> Dict[str, PaperInfo]:
         """
@@ -179,18 +217,34 @@ class PaperSearcher:
                     row['urls'] = '; '.join(row['urls'])
                     writer.writerow(row)
 
-    def fetch_vis2025_page(self) -> Optional[str]:
+    def papers_list_url(self, year: Optional[int] = None) -> str:
         """
-        Fetch the IEEE VIS 2025 papers list page.
+        Build the URL of the accepted-papers page for a conference year.
+
+        Args:
+            year: Conference year (defaults to the tracker's year)
+
+        Returns:
+            URL string for the papers list page.
+        """
+        return f"https://ieeevis.org/year/{year or self.year}/info/program/papers_list/"
+
+    def fetch_papers_page(self, year: Optional[int] = None) -> Optional[str]:
+        """
+        Fetch the IEEE VIS accepted-papers page for a given year.
+
+        Args:
+            year: Conference year (defaults to the tracker's year)
 
         Returns:
             HTML content of the page, or None if fetch fails.
         """
-        url = "https://ieeevis.org/year/2025/info/program/papers_list"
+        year = year or self.year
+        url = self.papers_list_url(year)
         try:
-            logger.info(f"Fetching VIS 2025 papers from {url}")
+            logger.info(f"Fetching VIS {year} papers from {url}")
             response = requests.get(url, timeout=30, headers={
-                'User-Agent': 'Mozilla/5.0 (compatible; VIS2025PaperTracker/1.0)',
+                'User-Agent': f'Mozilla/5.0 (compatible; VISPaperTracker/1.2; +VIS{year})',
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Charset': 'utf-8'
             })
@@ -201,15 +255,15 @@ class PaperSearcher:
             html_content = response.text
 
             # Fix common HTML entity encoding issues
-            html_content = html_content.replace('â\x80\x9c', '"')  # Left double quote
-            html_content = html_content.replace('â\x80\x9d', '"')  # Right double quote
-            html_content = html_content.replace('â\x80\x99', "'")  # Right single quote
-            html_content = html_content.replace('â\x80\x93', '–')  # En dash
-            html_content = html_content.replace('â\x80\x94', '—')  # Em dash
+            html_content = html_content.replace('\xe2\x80\x9c', '"')  # Left double quote
+            html_content = html_content.replace('\xe2\x80\x9d', '"')  # Right double quote
+            html_content = html_content.replace('\xe2\x80\x99', "'")  # Right single quote
+            html_content = html_content.replace('\xe2\x80\x93', '\u2013')  # En dash
+            html_content = html_content.replace('\xe2\x80\x94', '\u2014')  # Em dash
 
             return html_content
         except Exception as e:
-            logger.error(f"Failed to fetch VIS 2025 papers page: {e}")
+            logger.error(f"Failed to fetch VIS {year} papers page: {e}")
             return None
 
     def clean_author_list(self, authors: str) -> str:
@@ -262,6 +316,22 @@ class PaperSearcher:
 
         return cleaned_count
 
+    def determine_award(self, heading: str) -> str:
+        """
+        Extract an award designation from a heading, if present.
+
+        Args:
+            heading: Section or session heading text
+
+        Returns:
+            "Best Paper", "Honorable Mention", or "" when no award is mentioned.
+        """
+        if "Best Paper" in heading:
+            return "Best Paper"
+        if "Honorable Mention" in heading:
+            return "Honorable Mention"
+        return ""
+
     def determine_paper_type(self, session_name: str, title: str) -> str:
         """
         Determine paper type based on session name and title patterns.
@@ -277,7 +347,7 @@ class PaperSearcher:
         session_lower = session_name.lower()
         # title_lower kept for potential future use in classification
 
-        if "short" in session_lower or "short paper" in session_lower:
+        if "short" in session_lower:
             return "short"
         elif "poster" in session_lower:
             return "poster"
@@ -290,17 +360,41 @@ class PaperSearcher:
         else:
             return "full"
 
-    def scrape_vis2025_papers(self) -> List[PaperInfo]:
+    def scrape_papers(self, year: Optional[int] = None) -> List[PaperInfo]:
         """
-        Scrape papers directly from the IEEE VIS 2025 website.
+        Scrape papers directly from the IEEE VIS website for a given year.
+
+        The page groups papers under an "Accepted Full Papers" / "Accepted Short
+        Papers" heading, with one <h2> per session and one <p> per paper of the
+        form: <strong>Title<span> (TVCG)</span></strong><br>Authors<span> - Site</span>
+
+        Args:
+            year: Conference year (defaults to the tracker's year)
 
         Returns:
             List of PaperInfo objects scraped from the website.
         """
-        html_content = self.fetch_vis2025_page()
+        year = year or self.year
+        html_content = self.fetch_papers_page(year)
         if not html_content:
             return []
 
+        return self.parse_papers_html(html_content, year)
+
+    def parse_papers_html(self, html_content: str, year: Optional[int] = None) -> List[PaperInfo]:
+        """
+        Parse the accepted-papers HTML into PaperInfo objects.
+
+        Kept separate from fetching so the parser can be exercised on saved HTML.
+
+        Args:
+            html_content: Raw HTML of the accepted-papers page
+            year: Conference year used only for logging
+
+        Returns:
+            List of unique PaperInfo objects.
+        """
+        year = year or self.year
         papers = []
         soup = BeautifulSoup(html_content, 'html.parser')
 
@@ -308,103 +402,89 @@ class PaperSearcher:
         for script in soup(["script", "style"]):
             script.decompose()
 
-        # Find all headers and paper paragraphs for context-aware parsing
-        headers = soup.find_all(['h1', 'h2', 'h3', 'h4'])
-        paper_paragraphs = soup.find_all('p')
+        # Only the main article carries papers; the nav/footer must be ignored
+        content = soup.find('article') or soup.find('main') or soup
 
-        # Create a mapping of elements to their positions for better context detection
-        # This allows us to find the most recent header before each paper paragraph
-        all_elements = soup.find_all(['h1', 'h2', 'h3', 'h4', 'p'])
-        element_positions = {elem: i for i, elem in enumerate(all_elements)}
-
-        current_session = ""
+        current_category = ""   # from the h1 ("Accepted Full Papers", ...)
+        current_session = ""    # from the h2 (session title)
         current_award = ""
-        current_paper_type = "full"
 
-        for p in paper_paragraphs:
-            # Find the most recent header before this paragraph to establish context
-            p_position = element_positions.get(p, float('inf'))
+        for elem in content.find_all(['h1', 'h2', 'h3', 'h4', 'p']):
+            text = elem.get_text(" ", strip=True)
 
-            most_recent_header = None
-            most_recent_position = -1
+            if elem.name == 'h1':
+                current_category = text
+                current_session = ""
+                current_award = self.determine_award(text)
+                continue
 
-            # Scan backwards through headers to find the closest preceding one
-            for header in headers:
-                h_position = element_positions.get(header, -1)
-                if h_position < p_position and h_position > most_recent_position:
-                    most_recent_header = header
-                    most_recent_position = h_position
+            if elem.name in ('h2', 'h3', 'h4'):
+                current_session = text
+                current_award = self.determine_award(text) or self.determine_award(current_category)
+                continue
 
-            # Update session context from the most recent header
-            if most_recent_header:
-                header_text = most_recent_header.get_text(strip=True)
-                logger.debug(f"Found header: {header_text}")
+            strong_tag = elem.find('strong')
+            if not strong_tag:
+                continue
 
-                # Extract session information and paper type from header
-                current_session = header_text
-                current_paper_type = self.determine_paper_type(header_text, "")
+            # A trailing "(TVCG)" / "(CG&A)" tag lives inside the <strong>
+            venue = ""
+            venue_span = strong_tag.find('span')
+            if venue_span:
+                venue = venue_span.get_text(strip=True).strip('() ')
+                venue_span.extract()
 
-                # Parse award information from header text
-                if "Best Paper" in header_text:
-                    current_award = "Best Paper"
-                elif "Honorable Mention" in header_text:
-                    current_award = "Honorable Mention"
-                else:
-                    current_award = ""
+            raw_title = strong_tag.get_text(strip=True)
+            strong_tag.extract()
 
-            # Look for papers in the format: <strong>Title</strong><br/>by Authors
-            strong_tag = p.find('strong')
-            if strong_tag:
-                # Get the full text of the paragraph
-                full_text = p.get_text()
+            # A trailing span after the authors carries the presentation site
+            location = ""
+            location_span = elem.find('span')
+            if location_span:
+                location = location_span.get_text(strip=True).lstrip('\u00b7-\u2013\u2014 ').strip()
+                location_span.extract()
 
-                # Extract title from strong tag
-                raw_title = strong_tag.get_text(strip=True)
+            # Whatever text remains in the paragraph is the author list
+            raw_authors = elem.get_text(" ", strip=True)
+            raw_authors = re.sub(r'^by\s+', '', raw_authors, flags=re.IGNORECASE).strip()
 
-                # Look for "by Authors" pattern after the title
-                by_match = re.search(r'by\s+(.+?)(?:\n|$)', full_text, re.IGNORECASE | re.DOTALL)
-                if by_match:
-                    raw_authors = by_match.group(1).strip()
+            title = html.unescape(raw_title).strip()
+            title = re.sub(r'^["\'\u201c\u201d]|["\'\u201c\u201d]$', '', title)  # Remove wrapping quotes
 
-                    # Clean up title
-                    title = html.unescape(raw_title).strip()
-                    title = re.sub(r'^["\'""]|["\'""]$', '', title)  # Remove quotes
+            # Awards are sometimes bracketed in the title itself
+            award = current_award
+            for marker, label in (("[Honorable Mention]", "Honorable Mention"),
+                                  ("[Best Paper]", "Best Paper")):
+                if marker in title:
+                    award = label
+                    title = title.replace(marker, "").strip()
 
-                    # Extract award from title if present
-                    award_in_title = current_award
-                    if "[Honorable Mention]" in title:
-                        award_in_title = "Honorable Mention"
-                        title = title.replace("[Honorable Mention]", "").strip()
-                    elif "[Best Paper]" in title:
-                        award_in_title = "Best Paper"
-                        title = title.replace("[Best Paper]", "").strip()
+            authors = self.clean_author_list(html.unescape(raw_authors))
 
-                    # Clean up authors
-                    authors = self.clean_author_list(raw_authors)
+            paper_type = self.determine_paper_type(f"{current_category} {current_session}", title)
 
-                    # Determine paper type for this specific paper
-                    paper_type = self.determine_paper_type(current_session, title)
+            # Skip posters - we only track full and short papers
+            if paper_type == "poster":
+                logger.debug(f"Skipping poster: {title[:50]}...")
+                continue
 
-                    # Skip posters - we only track full and short papers
-                    if paper_type == "poster":
-                        logger.debug(f"Skipping poster: {title[:50]}...")
-                        continue
+            # Validate this looks like a real paper
+            if not (len(title) > 10 and len(authors) > 3 and len(title.split()) >= 3):
+                logger.debug(f"Skipping non-paper entry: {title[:50]}...")
+                continue
 
-                    # Validate this looks like a real paper
-                    if (len(title) > 10 and len(authors) > 3 and
-                        len(title.split()) >= 3 and
-                        not any(skip in title.lower() for skip in ['session', 'award', 'tuesday', 'wednesday', 'thursday', 'friday'])):
+            logger.debug(f"Found paper: {title[:50]}... in session: {current_session}")
 
-                        logger.debug(f"Found paper: {title[:50]}... in session: {current_session}")
-
-                        papers.append(PaperInfo(
-                            title=title,
-                            authors=authors,
-                            session=current_session,
-                            award=award_in_title,
-                            paper_type=paper_type,
-                            last_checked_date=str(date.today())
-                        ))
+            papers.append(PaperInfo(
+                title=title,
+                authors=authors,
+                session=current_session or current_category,
+                award=award,
+                paper_type=paper_type,
+                venue=venue,
+                location=location,
+                last_checked_date=str(date.today())
+            ))
 
         # Remove duplicates based on title similarity
         unique_papers = []
@@ -417,7 +497,7 @@ class PaperSearcher:
             if not is_duplicate:
                 unique_papers.append(paper)
 
-        logger.info(f"Scraped {len(unique_papers)} unique papers from VIS 2025 website")
+        logger.info(f"Scraped {len(unique_papers)} unique papers from the VIS {year} website")
 
         # Log summary by paper type and session
         type_counts = {}
@@ -431,14 +511,15 @@ class PaperSearcher:
 
         return unique_papers
 
-    def save_scraped_papers_to_json(self, papers: List[PaperInfo], filename: str = "vis2025_papers.json") -> None:
+    def save_scraped_papers_to_json(self, papers: List[PaperInfo], filename: Optional[str] = None) -> None:
         """
         Save scraped papers to JSON file.
 
         Args:
             papers: List of PaperInfo objects to save
-            filename: Output filename (default: vis2025_papers.json)
+            filename: Output filename (default: vis<year>_papers.json)
         """
+        filename = filename or f"vis{self.year}_papers.json"
         papers_data = [asdict(paper) for paper in papers]
 
         # Remove tracking fields that aren't needed in the input file
@@ -455,51 +536,7 @@ class PaperSearcher:
 
         logger.info(f"Saved {len(papers)} papers to {filename}")
 
-    def extract_vis2025_papers(self, html_content: str) -> List[PaperInfo]:
-        """
-        Extract paper information from IEEE VIS 2025 website using regex patterns.
-
-        Args:
-            html_content: Raw HTML content from the VIS 2025 website
-
-        Returns:
-            List of PaperInfo objects extracted from the HTML
-
-        Note:
-            This is a legacy method kept for compatibility. The main scraping
-            logic now uses BeautifulSoup in scrape_vis2025_papers().
-        """
-        papers = []
-        
-        # This is a simplified parser - you might need to adjust based on the actual HTML structure
-        # The VIS 2025 page has papers listed with titles and authors
-        
-        # Define regex patterns to extract paper information from HTML
-        # This method is not currently used but kept for potential web scraping
-        paper_patterns = [
-            # Pattern for quoted titles: "Title" by Authors
-            r'"([^"]+)"\s+by\s+([^"]+?)(?=\s+[A-Z]|\s*$)',
-            # Pattern for unquoted titles: Title by Authors
-            r'([A-Z][^"]+?)\s+by\s+([^"]+?)(?=\s+[A-Z]|\s*$)',
-        ]
-
-        for pattern in paper_patterns:
-            matches = re.finditer(pattern, html_content)
-            for match in matches:
-                title = match.group(1).strip()
-                authors = match.group(2).strip()
-
-                # Basic validation: title should be substantial and not contain 'by' at start
-                if len(title) > 10 and 'by' not in title.lower()[:10]:
-                    papers.append(PaperInfo(
-                        title=title,
-                        authors=authors,
-                        last_checked_date=str(date.today())
-                    ))
-        
-        return papers
-    
-    def load_vis2025_papers_from_file(self, filepath: str) -> List[PaperInfo]:
+    def load_papers_from_file(self, filepath: str) -> List[PaperInfo]:
         """
         Load papers from a file (JSON or TXT format).
 
@@ -535,7 +572,75 @@ class PaperSearcher:
         
         return papers
     
-    def search_arxiv(self, title: str) -> Tuple[bool, str, str]:
+    def throttled_get(self, url: str, params: Dict, timeout: int = 15) -> requests.Response:
+        """
+        Issue a GET request with per-host spacing and backoff on rate limiting.
+
+        Waits out the host's minimum request interval, then retries HTTP 429 and
+        5xx responses with exponential backoff, honouring Retry-After when the
+        server sends it.
+
+        Args:
+            url: Request URL
+            params: Query parameters
+            timeout: Per-request timeout in seconds
+
+        Returns:
+            The successful Response object.
+
+        Raises:
+            requests.RequestException: If every attempt fails.
+        """
+        host = urlparse(url).netloc
+        min_interval = self.host_delays.get(host, self.request_delay)
+        backoff = min_interval * 2
+
+        last_error = None
+        for attempt in range(self.max_retries + 1):
+            # Respect the minimum spacing between requests to this host
+            elapsed = time.monotonic() - self.last_request_time.get(host, 0.0)
+            if elapsed < min_interval:
+                time.sleep(min_interval - elapsed)
+
+            try:
+                self.last_request_time[host] = time.monotonic()
+                response = requests.get(url, params=params, timeout=timeout,
+                                        headers=self.api_headers)
+
+                if response.status_code == 429 or response.status_code >= 500:
+                    last_error = requests.HTTPError(
+                        f"{response.status_code} from {host}", response=response)
+                    if attempt == self.max_retries:
+                        break
+                    # Prefer the server's own Retry-After hint when present
+                    retry_after = response.headers.get('Retry-After')
+                    wait = backoff
+                    if retry_after:
+                        try:
+                            wait = max(wait, float(retry_after))
+                        except ValueError:
+                            pass
+                    logger.warning(
+                        f"{host} returned {response.status_code}; waiting {wait:.0f}s "
+                        f"before retry {attempt + 1}/{self.max_retries}")
+                    time.sleep(wait)
+                    backoff *= 2
+                    continue
+
+                response.raise_for_status()
+                return response
+
+            except requests.RequestException as e:
+                last_error = e
+                if attempt == self.max_retries:
+                    break
+                logger.warning(f"Request to {host} failed ({e}); retrying in {backoff:.0f}s")
+                time.sleep(backoff)
+                backoff *= 2
+
+        raise last_error
+
+    def search_arxiv(self, title: str) -> Tuple[bool, str, str, bool]:
         """
         Search for a paper on arXiv using its title.
 
@@ -543,10 +648,12 @@ class PaperSearcher:
             title: The paper title to search for
 
         Returns:
-            Tuple of (found, url, abstract) where:
+            Tuple of (found, url, abstract, errored) where:
             - found: Boolean indicating if paper was found
             - url: arXiv URL if found, empty string otherwise
             - abstract: Paper abstract if found, empty string otherwise
+            - errored: True if the search could not be completed (so "not found"
+              is unknown rather than negative)
         """
         try:
             # Clean up title for better search - remove special characters
@@ -559,12 +666,11 @@ class PaperSearcher:
                 'max_results': 5
             }
 
-            response = requests.get(
-                'http://export.arxiv.org/api/query',
+            response = self.throttled_get(
+                'https://export.arxiv.org/api/query',
                 params=params,
                 timeout=15
             )
-            response.raise_for_status()
             
             # Parse XML response
             import xml.etree.ElementTree as ET
@@ -583,13 +689,13 @@ class PaperSearcher:
                     if self.titles_match(title, entry_title.text):
                         url = entry_id.text if entry_id is not None else ""
                         abstract = entry_summary.text.strip() if entry_summary is not None else ""
-                        return True, url, abstract
-            
-            return False, "", ""
-            
+                        return True, url, abstract, False
+
+            return False, "", "", False
+
         except Exception as e:
             logger.error(f"Error searching arXiv for '{title}': {e}")
-            return False, "", ""
+            return False, "", "", True
     
     def titles_match(self, title1: str, title2: str, threshold: float = 0.7) -> bool:
         """
@@ -619,7 +725,7 @@ class PaperSearcher:
         
         return intersection / union >= threshold
     
-    def search_semantic_scholar(self, title: str, authors: str = "") -> Tuple[bool, str, str]:
+    def search_semantic_scholar(self, title: str, authors: str = "") -> Tuple[bool, str, str, bool]:
         """
         Search for a paper on Semantic Scholar using title and optional authors.
 
@@ -628,10 +734,11 @@ class PaperSearcher:
             authors: Comma-separated author names to improve search accuracy
 
         Returns:
-            Tuple of (found, url, abstract) where:
+            Tuple of (found, url, abstract, errored) where:
             - found: Boolean indicating if paper was found
             - url: Semantic Scholar URL if found, empty string otherwise
             - abstract: Paper abstract (truncated to 1000 chars) if found, empty otherwise
+            - errored: True if the search could not be completed
         """
         try:
             # Clean up title by removing special characters
@@ -652,33 +759,33 @@ class PaperSearcher:
                 'limit': 5
             }
 
-            response = requests.get(
+            response = self.throttled_get(
                 'https://api.semanticscholar.org/graph/v1/paper/search',
                 params=params,
                 timeout=15
             )
 
-            if response.status_code == 200:
-                data = response.json()
-                papers = data.get('data', [])
+            data = response.json()
+            papers = data.get('data', [])
 
-                for paper_data in papers:
-                    if self.titles_match(title, paper_data.get('title', '')):
-                        url = f"https://www.semanticscholar.org/paper/{paper_data.get('paperId', '')}"
-                        abstract = paper_data.get('abstract', '')
-                        return True, url, abstract[:1000] if abstract else ""
+            for paper_data in papers:
+                if self.titles_match(title, paper_data.get('title', '')):
+                    url = f"https://www.semanticscholar.org/paper/{paper_data.get('paperId', '')}"
+                    abstract = paper_data.get('abstract', '')
+                    return True, url, abstract[:1000] if abstract else "", False
 
-            return False, "", ""
+            return False, "", "", False
 
         except Exception as e:
-            logger.debug(f"Error searching Semantic Scholar for '{title}': {e}")
-            return False, "", ""
+            logger.error(f"Error searching Semantic Scholar for '{title}': {e}")
+            return False, "", "", True
 
     def search_paper_online(self, paper: PaperInfo) -> PaperInfo:
         """
         Search for a paper across multiple academic sources.
 
-        Searches are performed in priority order (arXiv first, then Semantic Scholar).
+        Searches are performed in priority order over self.sources (arXiv first,
+        then Semantic Scholar, unless narrowed with --sources).
         Updates the paper's status, URLs, abstract, and timestamps based on findings.
 
         Args:
@@ -689,16 +796,24 @@ class PaperSearcher:
         """
         today = str(date.today())
         paper.last_checked_date = today
+        was_found = paper.status == "found"
+        search_errors = 0
 
-        # Try different search sources in priority order
-        sources = [
-            ('arxiv', self.search_arxiv(paper.title)),
-            ('semantic_scholar', self.search_semantic_scholar(paper.title, paper.authors))
-        ]
+        # Try search sources in priority order, lazily: a hit on arXiv means the
+        # Semantic Scholar request is never made.
+        searchers = {
+            'arxiv': lambda: self.search_arxiv(paper.title),
+            'semantic_scholar': lambda: self.search_semantic_scholar(paper.title, paper.authors),
+        }
+        sources = [(name, searchers[name]) for name in self.sources]
 
-        for source_name, (found, url, abstract) in sources:
+        for source_name, search in sources:
+            found, url, abstract, errored = search()
+            if errored:
+                search_errors += 1
+
             if found:
-                if paper.status != "found":
+                if not was_found:
                     paper.first_found_date = today
                     logger.info(f"Found new paper on {source_name}: {paper.title[:60]}...")
 
@@ -713,12 +828,20 @@ class PaperSearcher:
                 if abstract and len(paper.abstract) < len(abstract):
                     paper.abstract = abstract
 
-                # If we found it on arXiv, that's usually the best source, so break
+                # If we found it on arXiv, that's usually the best source, so stop
                 if source_name == 'arxiv':
                     break
 
-        if paper.status == "not_found":
-            logger.debug(f"Paper not found: {paper.title[:60]}...")
+        if paper.status != "found":
+            if search_errors:
+                # A source that never answered makes "not found" unreliable, so mark
+                # the paper for another attempt instead of recording it as missing.
+                paper.status = "error"
+                logger.warning(f"Search incomplete ({search_errors} source(s) failed): "
+                               f"{paper.title[:60]}...")
+            else:
+                paper.status = "not_found"
+                logger.debug(f"Paper not found: {paper.title[:60]}...")
 
         return paper
     
@@ -730,9 +853,11 @@ class PaperSearcher:
         and saves results after all searches complete.
         Includes rate limiting to avoid overwhelming APIs.
         """
-        logger.info(f"Checking {len(self.papers)} papers for availability...")
+        logger.info(f"Checking {len(self.papers)} papers for availability "
+                    f"using: {', '.join(self.sources)}")
 
-        papers_to_check = [(title, paper) for title, paper in self.papers.items() if paper.status == "not_found"]
+        papers_to_check = [(title, paper) for title, paper in self.papers.items()
+                           if paper.status in ("not_found", "error")]
         total_papers = len(papers_to_check)
 
         for i, (title, paper) in enumerate(papers_to_check, 1):
@@ -746,9 +871,12 @@ class PaperSearcher:
                 self.save_data()
                 logger.debug(f"Progress saved after {i} papers")
 
-            # Rate limiting to respect API usage policies
-            time.sleep(self.request_delay)
+            # Rate limiting is handled per host inside throttled_get()
 
+        errored = sum(1 for _, paper in papers_to_check if paper.status == "error")
+        if errored:
+            logger.warning(f"{errored} papers could not be checked (search errors); "
+                           f"re-run --update to retry them")
         logger.info("Update complete!")
     
     def add_papers_from_list(self, paper_list: List[Dict]) -> None:
@@ -774,6 +902,105 @@ class PaperSearcher:
         if added_count > 0:
             self.save_data()
     
+    def arxiv_pdf_url(self, urls: List[str]) -> str:
+        """
+        Find an arXiv PDF URL among a paper's recorded URLs.
+
+        arXiv abstract pages map directly onto the PDF for the same identifier,
+        so an /abs/ link is enough to locate the file.
+
+        Args:
+            urls: URLs recorded for a paper
+
+        Returns:
+            PDF URL, or "" when the paper has no arXiv link.
+        """
+        for url in urls:
+            match = re.search(r'arxiv\.org/(?:abs|pdf)/([^/?#]+)', url)
+            if match:
+                arxiv_id = match.group(1).removesuffix('.pdf')
+                return f"https://arxiv.org/pdf/{arxiv_id}"
+        return ""
+
+    def pdf_filename(self, paper: PaperInfo, pdf_url: str) -> str:
+        """
+        Build a readable, filesystem-safe filename for a paper's PDF.
+
+        Args:
+            paper: The paper being downloaded
+            pdf_url: The arXiv PDF URL, used for its identifier
+
+        Returns:
+            Filename of the form "Paper_Title_2607.28694v1.pdf".
+        """
+        safe_title = re.sub(r'[^\w\s-]', '', paper.title).strip()
+        safe_title = re.sub(r'\s+', '_', safe_title)[:100].rstrip('_')
+        arxiv_id = pdf_url.rsplit('/', 1)[-1]
+        return f"{safe_title}_{arxiv_id}.pdf"
+
+    def download_pdfs(self, pdf_dir: Optional[str] = None) -> Dict[str, int]:
+        """
+        Download PDFs for papers that were found on arXiv.
+
+        Only arXiv hits are downloadable: Semantic Scholar links point at
+        publisher landing pages, which are often paywalled and have no
+        predictable PDF location. Papers whose PDF is already on disk are
+        skipped, so the command can be re-run after each --update.
+
+        Args:
+            pdf_dir: Destination directory (default: paper_pdfs_<year>)
+
+        Returns:
+            Dictionary with downloaded/skipped/unavailable/failed counts.
+        """
+        pdf_path = Path(pdf_dir or f"paper_pdfs_{self.year}")
+        pdf_path.mkdir(exist_ok=True)
+
+        found_papers = [p for p in self.papers.values() if p.status == "found"]
+        counts = {'downloaded': 0, 'skipped': 0, 'unavailable': 0, 'failed': 0}
+
+        logger.info(f"Downloading PDFs for {len(found_papers)} found papers into {pdf_path}/")
+
+        for paper in found_papers:
+            pdf_url = self.arxiv_pdf_url(paper.urls)
+            if not pdf_url:
+                # Found on Semantic Scholar only - no reliable PDF to fetch
+                counts['unavailable'] += 1
+                continue
+
+            destination = pdf_path / self.pdf_filename(paper, pdf_url)
+            if destination.exists() and destination.stat().st_size > 0:
+                paper.pdf_path = str(destination)
+                counts['skipped'] += 1
+                continue
+
+            try:
+                response = self.throttled_get(pdf_url, params={}, timeout=60)
+                if not response.content.startswith(b'%PDF'):
+                    logger.warning(f"Not a PDF at {pdf_url} for: {paper.title[:60]}...")
+                    counts['failed'] += 1
+                    continue
+
+                destination.write_bytes(response.content)
+                paper.pdf_path = str(destination)
+                counts['downloaded'] += 1
+                logger.info(f"Downloaded ({counts['downloaded']}): {destination.name}")
+
+                # Record progress regularly so an interrupted run is not lost
+                if counts['downloaded'] % 10 == 0:
+                    self.save_data()
+
+            except Exception as e:
+                logger.error(f"Failed to download {pdf_url} for '{paper.title[:60]}...': {e}")
+                counts['failed'] += 1
+
+        self.save_data()
+        logger.info(f"PDF download complete: {counts['downloaded']} downloaded, "
+                    f"{counts['skipped']} already present, "
+                    f"{counts['unavailable']} without an arXiv link, "
+                    f"{counts['failed']} failed")
+        return counts
+
     def get_availability_stats(self) -> Dict:
         """
         Calculate statistics about paper availability.
@@ -868,7 +1095,7 @@ class PaperSearcher:
         stats = self.get_availability_stats()
 
         report = f"""
-IEEE VIS 2025 Paper Availability Report
+IEEE VIS {self.year} Paper Availability Report
 Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 ========================================
 
@@ -936,44 +1163,68 @@ PAPERS FOUND BY DATE
 
 def main() -> None:
     """
-    Main entry point for the IEEE VIS 2025 paper tracker.
+    Main entry point for the IEEE VIS paper tracker.
 
     Parses command line arguments and executes requested operations:
+    - --year: Conference year to track (default: DEFAULT_YEAR)
+    - --scrape: Scrape the accepted-papers page for that year
     - --add-papers: Load papers from a file
     - --update: Search for all tracked papers online
     - --report: Generate and display availability report
     - --data-dir: Specify custom data directory
     """
-    parser = argparse.ArgumentParser(description='Track IEEE VIS 2025 paper availability')
+    parser = argparse.ArgumentParser(description='Track IEEE VIS paper availability')
+    parser.add_argument('--year', type=int, default=DEFAULT_YEAR,
+                        help=f'IEEE VIS conference year to track (default: {DEFAULT_YEAR})')
     parser.add_argument('--update', action='store_true', help='Update all papers')
     parser.add_argument('--report', action='store_true', help='Generate status report')
     parser.add_argument('--add-papers', type=str, help='Add papers from file (JSON or TXT)')
-    parser.add_argument('--scrape', action='store_true', help='Scrape papers from VIS 2025 website and save to JSON')
-    parser.add_argument('--output', type=str, default='vis2025_papers.json', help='Output filename for scraped papers')
-    parser.add_argument('--data-dir', type=str, default='paper_tracking_data', help='Data directory')
+    parser.add_argument('--scrape', action='store_true', help='Scrape papers from the VIS website and save to JSON')
+    parser.add_argument('--output', type=str, help='Output filename for scraped papers (default: vis<year>_papers.json)')
+    parser.add_argument('--data-dir', type=str, help='Data directory (default: paper_tracking_data_<year>)')
     parser.add_argument('--log-file', type=str, help='Log file for detailed status logging')
     parser.add_argument('--debug', action='store_true', help='Enable debug logging')
     parser.add_argument('--clean-authors', action='store_true', help='Clean author lists in existing data to fix formatting issues')
-    
+    parser.add_argument('--sources', type=str, default=','.join(DEFAULT_SOURCES),
+                        help=f'Comma-separated search sources in priority order '
+                             f'(default: {",".join(DEFAULT_SOURCES)}). Semantic Scholar is opt-in '
+                             f'because its unauthenticated API rate-limits heavily: '
+                             f'--sources arxiv,semantic_scholar')
+    parser.add_argument('--download-pdfs', action='store_true',
+                        help='Download PDFs for papers found on arXiv')
+    parser.add_argument('--pdf-dir', type=str,
+                        help='Directory for downloaded PDFs (default: paper_pdfs_<year>)')
+
     args = parser.parse_args()
 
     # Set debug logging if requested
     if args.debug:
         logging.getLogger().setLevel(logging.DEBUG)
 
-    searcher = PaperSearcher(args.data_dir, args.log_file)
-    
+    # Each year gets its own tracking database. 2025 keeps the original
+    # directory name so existing data stays where it is.
+    data_dir = args.data_dir or ('paper_tracking_data' if args.year == 2025
+                                 else f'paper_tracking_data_{args.year}')
+    output_file = args.output or f'vis{args.year}_papers.json'
+
+    sources = [s.strip() for s in args.sources.split(',') if s.strip()]
+    unknown = [s for s in sources if s not in ALL_SOURCES]
+    if unknown or not sources:
+        parser.error(f"--sources must be a comma-separated subset of {','.join(ALL_SOURCES)}")
+
+    searcher = PaperSearcher(data_dir, args.log_file, year=args.year, sources=sources)
+
     # Execute requested operations
     if args.scrape:
-        papers = searcher.scrape_vis2025_papers()
+        papers = searcher.scrape_papers()
         if papers:
-            searcher.save_scraped_papers_to_json(papers, args.output)
-            print(f"Successfully scraped {len(papers)} papers and saved to {args.output}")
+            searcher.save_scraped_papers_to_json(papers, output_file)
+            print(f"Successfully scraped {len(papers)} papers and saved to {output_file}")
         else:
-            print("Failed to scrape papers from VIS 2025 website")
+            print(f"Failed to scrape papers from the VIS {args.year} website")
 
     if args.add_papers:
-        papers = searcher.load_vis2025_papers_from_file(args.add_papers)
+        papers = searcher.load_papers_from_file(args.add_papers)
         searcher.add_papers_from_list([asdict(p) for p in papers])
         logger.info(f"Added {len(papers)} papers from {args.add_papers}")
 
@@ -984,42 +1235,18 @@ def main() -> None:
         cleaned_count = searcher.clean_existing_authors()
         print(f"Cleaned author lists for {cleaned_count} papers")
 
+    if args.download_pdfs:
+        counts = searcher.download_pdfs(args.pdf_dir)
+        print(f"PDFs: {counts['downloaded']} downloaded, {counts['skipped']} already present, "
+              f"{counts['unavailable']} without an arXiv link, {counts['failed']} failed")
+
     if args.report:
         print(searcher.generate_report())
 
-    # Initialize with sample papers only if starting completely fresh and no operations were performed
-    if not any([args.update, args.report, args.add_papers, args.scrape, args.clean_authors]):
-        if not searcher.papers and not searcher.index_file.exists():
-            # Default sample papers from VIS 2025 Best Papers session
-            sample_papers = [
-                {
-                    'title': '"They Aren\'t Built For Me": An Exploratory Study of Strategies for Measurement of Graphical Primitives in Tactile Graphics',
-                    'authors': 'Areen Khalaila, Lane Harrison, Nam Wook Kim, & Dylan Cashman',
-                    'session': 'Best Papers',
-                    'award': 'Best Paper'
-                },
-                {
-                    'title': 'ReVISit 2: A Full Experiment Life Cycle User Study Framework',
-                    'authors': 'Zach Cutler, Jack Wilburn, Hilson Shrestha, Yiren Ding, Brian Bollen, Khandaker Abrar Nadib, Tingying He, Andrew McNutt, Lane Harrison, & Alexander Lex',
-                    'session': 'Best Papers',
-                    'award': 'Best Paper'
-                },
-                {
-                    'title': 'Beyond Problem Solving: Framing and Problem–Solution Co-Evolution in Data Visualization Design',
-                    'authors': 'Paul Parsons & Prakash Chandra Shukla',
-                    'session': 'Best Papers',
-                    'award': 'Best Paper'
-                },
-                {
-                    'title': 'ConceptViz: A Visual Analytics Approach for Exploring Concepts in Large Language Models',
-                    'authors': 'Haoxuan Li, Zhen Wen, Qiqi Jiang, Chenxiao Li, Yuwei Wu, Yuchen Yang, Yiyao Wang, Xiuqi Huang, Minfeng Zhu, & Wei Chen',
-                    'session': 'VA for AI',
-                    'award': 'Honorable Mention'
-                }
-            ]
-            searcher.add_papers_from_list(sample_papers)
+    if not any([args.update, args.report, args.add_papers, args.scrape, args.clean_authors,
+                args.download_pdfs]):
         print("Use --help for available options")
-        print(f"Currently tracking {len(searcher.papers)} papers")
+        print(f"Currently tracking {len(searcher.papers)} papers for VIS {args.year}")
 
 if __name__ == "__main__":
     main()

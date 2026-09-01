@@ -8,7 +8,7 @@ author productivity and collaboration patterns.
 Authors: Claudio Silva & Claude
 License: MIT License
 Version: 1.0.0
-Date: 2025
+Date: 2026
 """
 
 import json
@@ -16,6 +16,7 @@ import csv
 from collections import Counter, defaultdict
 from pathlib import Path
 import argparse
+from vis_paper_tracker import DEFAULT_YEAR
 import re
 try:
     import matplotlib.pyplot as plt
@@ -108,14 +109,14 @@ def analyze_authorship(papers: dict) -> dict:
     }
 
 
-def generate_author_report(analysis: dict, top_n: int = 20) -> str:
+def generate_author_report(analysis: dict, top_n: int = 20, year: int = DEFAULT_YEAR) -> str:
     """Generate a comprehensive author analysis report."""
     author_counts = analysis['author_counts']
     collaboration_data = analysis['collaboration_data']
     paper_type_counts = analysis['paper_type_counts']
 
     report = []
-    report.append("VIS 2025 Author Analysis Report")
+    report.append(f"VIS {year} Author Analysis Report")
     report.append("=" * 40)
     report.append(f"Total papers analyzed: {analysis['total_papers']}")
     report.append(f"Papers with author data: {analysis['papers_with_authors']}")
@@ -155,7 +156,8 @@ def generate_author_report(analysis: dict, top_n: int = 20) -> str:
     return "\n".join(report)
 
 
-def plot_author_histogram(analysis: dict, filename: str = "author_histogram.png", show_plot: bool = False):
+def plot_author_histogram(analysis: dict, filename: str = "author_histogram.png", show_plot: bool = False,
+                          year: int = DEFAULT_YEAR):
     """Generate and save a histogram of papers per author."""
     if not MATPLOTLIB_AVAILABLE:
         print("Warning: matplotlib not available. Install with: pip install matplotlib")
@@ -177,7 +179,7 @@ def plot_author_histogram(analysis: dict, filename: str = "author_histogram.png"
     # Customize the plot
     plt.xlabel('Number of Papers', fontsize=12)
     plt.ylabel('Number of Authors', fontsize=12)
-    plt.title('Distribution of Papers per Author (VIS 2025)', fontsize=14, fontweight='bold')
+    plt.title(f'Distribution of Papers per Author (VIS {year})', fontsize=14, fontweight='bold')
     plt.grid(True, alpha=0.3)
 
     # Set x-axis to show integer values
@@ -275,8 +277,10 @@ def save_author_csv(analysis: dict, filename: str = "author_analysis.csv"):
 def main():
     """Main entry point for the author analysis script."""
     parser = argparse.ArgumentParser(description='Analyze VIS paper authorship data')
-    parser.add_argument('--data-dir', type=str, default='paper_tracking_data',
-                        help='Directory containing paper tracking data')
+    parser.add_argument('--year', type=int, default=DEFAULT_YEAR,
+                        help=f'IEEE VIS conference year being analyzed (default: {DEFAULT_YEAR})')
+    parser.add_argument('--data-dir', type=str,
+                        help='Directory containing paper tracking data (default: paper_tracking_data_<year>)')
     parser.add_argument('--top-n', type=int, default=20,
                         help='Number of top authors to show in report')
     parser.add_argument('--csv', type=str, default='author_analysis.csv',
@@ -294,8 +298,12 @@ def main():
 
     args = parser.parse_args()
 
+    # Mirror the tracker's per-year layout, keeping 2025 in its original directory
+    data_dir = args.data_dir or ('paper_tracking_data' if args.year == 2025
+                                 else f'paper_tracking_data_{args.year}')
+
     # Load paper data
-    papers = load_paper_data(args.data_dir)
+    papers = load_paper_data(data_dir)
     if not papers:
         return
 
@@ -305,7 +313,7 @@ def main():
 
     # Generate and display report
     if not args.stats_only:
-        report = generate_author_report(analysis, args.top_n)
+        report = generate_author_report(analysis, args.top_n, args.year)
         print(report)
 
     # Show histogram statistics
@@ -315,7 +323,7 @@ def main():
     # Generate histogram plot
     if args.histogram and not args.stats_only:
         if MATPLOTLIB_AVAILABLE:
-            plot_author_histogram(analysis, args.hist_file, args.show_plot)
+            plot_author_histogram(analysis, args.hist_file, args.show_plot, args.year)
         else:
             print("\nTo generate histograms, install matplotlib: pip install matplotlib")
 
