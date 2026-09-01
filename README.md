@@ -213,9 +213,10 @@ conference-only papers), and `location` records the presentation site listed by 
 
 ## Project Structure
 
-Only the scripts and documentation are version controlled. Everything the tools generate -
-the seed JSON, the tracking database, downloaded PDFs and analysis outputs - is git-ignored
-and reproducible with `--scrape`, `--update`, `--download-pdfs` and `analyze_authors.py`.
+The paper lists and tracking databases are version controlled - they are small, and keeping
+them makes each year's results a historical record even after the conference website changes.
+Downloaded PDFs and analysis outputs are git-ignored: re-fetchable with `--download-pdfs`
+and `analyze_authors.py` respectively.
 
 After setup, your project directory will look like this:
 
@@ -223,9 +224,9 @@ After setup, your project directory will look like this:
 vis-paper-tracker/
 ├── vis_paper_tracker.py       # Main script
 ├── analyze_authors.py          # Author analysis and visualization script
-├── vis2026_papers.json         # Seed data (created by --scrape; git-ignored)
+├── vis2026_papers.json         # Seed data (created by --scrape)
 ├── paper_pdfs_2026/            # Downloaded PDFs (optional, git-ignored)
-├── paper_tracking_data_2026/   # Live tracking database for VIS 2026 (git-ignored)
+├── paper_tracking_data_2026/   # Live tracking database for VIS 2026
 ├── paper_tracking_data/        # Live tracking database for VIS 2025 (legacy name)
 │   ├── paper_index.json        # Detailed search results
 │   └── paper_availability.csv  # Spreadsheet export

@@ -162,12 +162,11 @@ cython_debug/
 paper_tracking_data/*.json.bak
 paper_tracking_data/*.tmp
 *.log
-# Generated artifacts: everything below is reproducible from the scripts
-# (--scrape rebuilds the seed JSON, --update the tracking database,
-#  --download-pdfs the papers, analyze_authors.py the analysis outputs)
+# Downloaded paper PDFs: large, and re-fetchable with --download-pdfs
 paper_pdfs_*/
-paper_tracking_data_*/
-vis[0-9][0-9][0-9][0-9]_papers.json
+
+# Analysis outputs, regenerated on demand by analyze_authors.py
 author_analysis.csv
 author_histogram.png
+
 .DS_Store
